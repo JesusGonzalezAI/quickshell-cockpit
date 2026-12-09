@@ -1,0 +1,35 @@
+module cockpit
+singleton Tema 1.0 Tema.qml
+Ajuste 1.0 Ajuste.qml
+Aparece 1.0 Aparece.qml
+Barra 1.0 Barra.qml
+BarraTexto 1.0 BarraTexto.qml
+Boton 1.0 Boton.qml
+BotonConfirma 1.0 BotonConfirma.qml
+Cabecera 1.0 Cabecera.qml
+Chip 1.0 Chip.qml
+Cockpit 1.0 Cockpit.qml
+Deslizador 1.0 Deslizador.qml
+Donut 1.0 Donut.qml
+Encapsulado 1.0 Encapsulado.qml
+Energia 1.0 Energia.qml
+Equipo 1.0 Equipo.qml
+Fila 1.0 Fila.qml
+Funciones 1.0 Funciones.qml
+Grafica 1.0 Grafica.qml
+Grupo 1.0 Grupo.qml
+Ico 1.0 Ico.qml
+Interruptor 1.0 Interruptor.qml
+Lector 1.0 Lector.qml
+Memoria 1.0 Memoria.qml
+Metrica 1.0 Metrica.qml
+Mosaico 1.0 Mosaico.qml
+Nucleos 1.0 Nucleos.qml
+Opcion 1.0 Opcion.qml
+RanuraM2 1.0 RanuraM2.qml
+Red 1.0 Red.qml
+Segmento 1.0 Segmento.qml
+Sesiones 1.0 Sesiones.qml
+Sistema 1.0 Sistema.qml
+Spark 1.0 Spark.qml
+Tarjeta 1.0 Tarjeta.qml

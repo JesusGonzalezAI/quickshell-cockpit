@@ -1,0 +1,2 @@
+#!/bin/sh
+awk -v t="$(date +%s.%N)" 'BEGIN{u=35+30*sin(t/2.4); if(u<0)u=0; printf "{\"uso_pct\":%.1f,\"freq_mhz\":%d,\"freq_max_mhz\":1900,\"mem_gb\":9.7,\"activa\":true,\"estado\":\"active\"}\n", u, 700+11*u}'

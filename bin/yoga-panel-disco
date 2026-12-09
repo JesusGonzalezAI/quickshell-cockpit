@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""yoga-panel-disco (2026-12-01): la salud del NVMe del Yoga para Super+K → Sistema, como la ranura M.2 de la pestaña
+(temperatura, enlace PCIe, horas, TB escritos, vida). Solo lee y sin root: los contadores
+SMART los da udisks por D-Bus (él los refresca como root cada ~10 min); temperatura y enlace, de /sys.
+
+Salida, una línea:  nvme <modelo>|<°C>|<gen>|<x>|<x máx>|<horas>|<TB escritos>|<vida %>|<reserva %>|<errores>|<apagados bruscos>
+Lo que no se pueda leer sale vacío. Pruebas: pruebas/panel-disco.sh (YOGA_SYS y un busctl falso)."""
+import json
+import os
+import subprocess
+
+SYS = os.environ.get("YOGA_SYS", "/sys")
+N = f"{SYS}/class/nvme/nvme0"
+UD = "org.freedesktop.UDisks2"
+CTRL = UD + ".NVMe.Controller"
+
+
+def leer(ruta):
+    try:
+        with open(ruta) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def busctl(*args):
+    try:
+        r = subprocess.run(["busctl", "--json=short", *args], capture_output=True, text=True, timeout=4)
+        return json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def temperatura():
+    for d in sorted(os.listdir(N)) if os.path.isdir(N) else []:
+        if d.startswith("hwmon"):
+            t = leer(f"{N}/{d}/temp1_input")
+            if t.lstrip("-").isdigit():
+                return str(round(int(t) / 1000))
+    return ""
+
+
+def enlace():
+    vel = leer(f"{N}/device/current_link_speed").split(" ")[0]    # «16.0 GT/s PCIe»
+    gen = {"2.5": "1", "5.0": "2", "8.0": "3", "16.0": "4", "32.0": "5", "64.0": "6"}.get(vel, "")
+    return gen, leer(f"{N}/device/current_link_width"), leer(f"{N}/device/max_link_width")
+
+
+def ruta_udisks(modelo):
+    arbol = subprocess.run(["busctl", "tree", "--list", UD], capture_output=True, text=True, timeout=4).stdout \
+        if modelo else ""
+    clave = "/drives/" + "_".join(modelo.split())
+    return next((l.strip() for l in arbol.splitlines() if l.strip().startswith("/org/freedesktop/UDisks2" + clave)), "")
+
+
+def main():
+    modelo = leer(f"{N}/model")
+    gen, x, xmax = enlace()
+    horas = escrito = vida = reserva = errores = apagados = ""
+    try:
+        o = ruta_udisks(modelo)
+    except (OSError, subprocess.TimeoutExpired):
+        o = ""
+    if o:
+        a = busctl("call", UD, o, CTRL, "SmartGetAttributes", "a{sv}", "0")
+        a = {k: v.get("data") for k, v in a["data"][0].items()} if a and a.get("data") else {}
+        h = busctl("get-property", UD, o, CTRL, "SmartPowerOnHours")
+        horas = str(h["data"]) if h and "data" in h else ""
+        if "total_data_written" in a:
+            escrito = f"{a['total_data_written'] / 1e12:.2f}"
+        if "percent_used" in a:
+            vida = str(max(0, 100 - int(a["percent_used"])))
+        reserva = str(a.get("avail_spare", ""))
+        errores = str(a.get("media_errors", ""))
+        apagados = str(a.get("unsafe_shutdowns", ""))
+    print("nvme " + "|".join([" ".join(modelo.split()), temperatura(), gen, x, xmax,
+                               horas, escrito, vida, reserva, errores, apagados]))
+
+
+if __name__ == "__main__":
+    main()

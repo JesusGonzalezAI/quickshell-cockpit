@@ -1,0 +1,12 @@
+wifi=ExampleNet|82|866 Mbit/s
+cable=
+ip=192.0.2.42/24
+gw=192.0.2.1
+dev=wlp0s20f3
+dns=1.1.1.1
+conn=full
+ping=1.8
+h_builder=0.9
+h_storage=3.2
+h_edge=41.2
+hostlist=builder,storage,edge

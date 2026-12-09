@@ -1,0 +1,74 @@
+#!/bin/sh
+# yoga-procesos (2026-11-11): los programas que más CPU gastan AHORA, como top, para Super+K → Sistema → Procesos.
+#
+# Antes el panel usaba `ps -eo pcpu`, que es la media desde que nació el proceso (tiempo de CPU / edad): un python
+# recién lanzado salía al 100 % (lleva vivo una décima y la ha pasado entera calculando) y en top no aparecía.
+# Esto compara los ticks de /proc/<pid>/stat con los de la lectura anterior (guardada en $XDG_RUNTIME_DIR) y divide
+# por el tiempo real transcurrido: el mismo número que top (100 % = un núcleo entero).
+#
+# Agrupa por PROGRAMA: los procesos con el mismo ejecutable suman (Firefox y sus «Isolated Web Co»,
+# Brave y sus pestañas). Con un intérprete (python, node, bash…) manda el guion, no el intérprete: dos guiones python
+# distintos no se juntan. Los hilos del núcleo (sin línea de órdenes) van sueltos, con su nombre.
+#
+# Salida: hasta N líneas «top <pct> <mem_kb> <procesos> <nombre>», de más a menos (memoria propia: residente − compartida).
+# No saca nada si no hay con qué comparar: la primera vez, o si la lectura anterior tiene más de 10 s.
+# Un proceso se reconoce por pid + momento de arranque (un pid reutilizado no hereda los ticks del muerto).
+# Solo lee. Requiere gawk (Fedora). Uso: yoga-procesos [N]   (YOGA_PROCESOS_PROC / _ESTADO / _HZ solo para las pruebas)
+N=${1:-6}
+PROC=${YOGA_PROCESOS_PROC:-/proc}
+EST=${YOGA_PROCESOS_ESTADO:-${XDG_RUNTIME_DIR:-/tmp}/yoga-procesos.ant}
+HZ=${YOGA_PROCESOS_HZ:-100}
+NUEVO="$EST.$$"
+
+# shellcheck disable=SC2016
+LC_ALL=C gawk -v est="$EST" -v nuevo="$NUEVO" -v hz="$HZ" -v n="$N" -v up="$PROC/uptime" -v proc="$PROC" '
+function base(s) { sub(/ .*/, "", s); sub(/.*\//, "", s); sub(/^-/, "", s); return s }   # «-bash» = bash
+BEGIN {
+    orden = "sort -rn | head -" n
+    interp = "^(python[0-9.]*|node|bash|sh|dash|zsh|perl|ruby|uv|uvx|env)$"
+    while ((getline l < est) > 0) { split(l, a, " "); if (a[1] == "T") t0 = a[2]; else ant[a[1]] = a[2] }
+    close(est)
+    getline u < up; split(u, uu, " "); t1 = uu[1]; close(up)
+    vale = t0 > 0 && t1 > t0 && t1 - t0 <= 10        # si no, se apunta y no se compara
+}
+FNR == 1 {
+    s = $0; i = index(s, "("); if (!i || !match(s, /.*\)/)) next
+    pid = substr(s, 1, i - 2); com = substr(s, i + 1, RLENGTH - i - 1)
+    split(substr(s, RLENGTH + 2), f, " ")           # f[1] = estado (campo 3); utime 14, stime 15, arranque 22, rss 24
+    id = pid ":" f[20]; tk = f[12] + f[13]; ahora[id] = tk
+    # el programa: argv[0] (o el guion, si argv[0] es un intérprete); sin línea de órdenes = hilo del núcleo, suelto
+    cf = proc "/" pid "/cmdline"; k = 0; delete av
+    RS = "\0"; while (k < 6 && (getline x < cf) > 0) av[++k] = x; close(cf); RS = "\n"
+    if (k == 0) { nom = com; clave = "k" pid }
+    else {
+        nom = base(av[1])
+        if (nom ~ interp) {   # el guion: se saltan opciones, VAR=valor y «run»; -c = código suelto (queda el intérprete)
+            nn = nom
+            for (j = 2; j <= k; j++) {
+                arg = av[j]
+                if (arg == "-c") break
+                if (arg == "-m") { if (j < k) nn = av[j + 1]; break }
+                if (arg ~ /^-[WXO]$/) { j++; continue }
+                if (arg ~ /^-/ || arg ~ /=/ || arg == "run" || arg == "tool") continue
+                nn = base(arg); break
+            }
+            nom = nn
+        }
+        # Chromium/Flatpak se lanzan como «/proc/self/exe» o reescriben su título: entonces, el nombre del núcleo
+        if (nom == "" || nom == "exe" || nom ~ /^:/) nom = com
+        clave = nom
+    }
+    # memoria propia (residente menos compartida, statm): sumar el RSS de 24 procesos de Firefox contaba varias veces lo
+    # compartido (7,5 GB frente a ~3,7). Páginas de 4 KB (x86_64)
+    sf = proc "/" pid "/statm"; m = 0; if ((getline sm < sf) > 0) { split(sm, q, " "); m = q[2] - q[3]; if (m < 0) m = 0 }; close(sf)
+    gsub(/ /, "_", nom); nombre[clave] = nom; procs[clave]++; mem[clave] += m * 4
+    if (vale && (id in ant)) pct[clave] += 100 * (tk - ant[id]) / (hz * (t1 - t0))
+}
+END {
+    for (c in pct) if (pct[c] > 0) printf "%.1f %d %d %s\n", pct[c], mem[c], procs[c], nombre[c] | orden
+    close(orden)
+    printf "T %s\n", t1 > nuevo
+    for (p in ahora) print p, ahora[p] > nuevo
+    close(nuevo)
+}' "$PROC"/[0-9]*/stat 2>/dev/null | sed 's/^/top /'
+mv -f "$NUEVO" "$EST" 2>/dev/null || rm -f "$NUEVO"

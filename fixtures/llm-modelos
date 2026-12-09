@@ -1,0 +1,1 @@
+{"modelos": [{"nombre": "Qwen3-8B (int4)", "donde": "NPU", "ram_gb": 4.6, "capacidades": ["texto", "c\u00f3digo"]}, {"nombre": "MiniCPM-V 4.5", "donde": "NPU", "ram_gb": 5.1, "capacidades": ["visi\u00f3n", "texto"]}, {"nombre": "Mellum 12B", "donde": "Arc (GPU)", "ram_gb": 7.2, "capacidades": ["c\u00f3digo"]}], "npu_ram_total_gb": 9.7, "npu_activa": true, "arc_activa": true}

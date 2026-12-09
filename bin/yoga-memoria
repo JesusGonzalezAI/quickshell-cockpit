@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+"""yoga-memoria (2026-11-07): una línea JSON con el estado de la memoria para la pestaña Memoria de Super+K.
+
+Solo lee (/proc, /sys, cgroups del usuario); no necesita root. Las tasas (liberador, compactación, swap) salen de la
+diferencia con la lectura anterior, guardada en $XDG_RUNTIME_DIR/yoga-memoria.prev.
+Contexto: los tirones del 07/11 (CLAUDE.md del Yoga §Tirones): bloques de 2-4 MB que pide la gráfica, el liberador
+(kswapd) que despiertan, y el servicio de la NPU echando a Brave al swap con su caché de modelos.
+"""
+import glob
+import json
+import os
+import re
+import subprocess
+import time
+
+GB = 1024 ** 3
+CG = "/sys/fs/cgroup/user.slice/user-%d.slice/user@%d.service" % (os.getuid(), os.getuid())
+PREV = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "yoga-memoria.prev")
+
+
+def leer(p, d=""):
+    try:
+        with open(p) as f:
+            return f.read()
+    except OSError:
+        return d
+
+
+def num(p):
+    try:
+        return int(leer(p, "0").split()[0])
+    except (ValueError, IndexError):
+        return 0
+
+
+def meminfo():
+    m = {}
+    for l in leer("/proc/meminfo").splitlines():
+        k, v = l.split(":", 1)
+        m[k] = int(v.split()[0]) * 1024
+    return m
+
+
+def vmstat():
+    v = {}
+    for l in leer("/proc/vmstat").splitlines():
+        k, n = l.split()
+        v[k] = int(n)
+    return v
+
+
+GRAFICA_NOMBRES = [   # (patrón de la orden, nombre en la pestaña), el primero que case
+    (r"^niri", "Escritorio (niri)"), (r"/hex( |$)", "Dictado Hex"), (r"firefox|brave|chrom", "Navegador"),
+    (r"dms-mac/shell|quickshell/dms", "Barra (DMS)"), (r"qs -c yoga-panel", "Cabina"), (r"qs -c yoga-copilot", "Tarjeta Copilot"),
+    (r"llama-server", "Mellum (LLM local)"), (r"decider", "Decider (Super+A)"), (r"sd-cli|copilot-crear", "Crear imágenes"),
+    (r"kitty|foot|ghostty", "Terminales"), (r"Xwayland", "Xwayland"),
+]
+
+
+def _bytes(t, campo):
+    total = 0
+    for x in re.finditer(r"^drm-%s-(?:gtt|system):\s+(\d+)\s*(\w+)?" % campo, t, re.M):
+        total += int(x.group(1)) * {"KiB": 1024, "MiB": 1024 ** 2, "GiB": GB}.get(x.group(2) or "", 1)
+    return total
+
+
+def grafica_quien():
+    """(total, [(nombre, bytes)]) de la memoria de la gráfica, sin contar dos veces: niri abre la gráfica 5 veces (un
+    cliente cuenta una vez) y además tiene a mano las ventanas de todos (11/11: 1,26 GB «compartidos» que ya cuenta cada
+    programa; con ellos la pestaña decía 5 GB y eran 3,8). A niri se le cuenta solo lo suyo."""
+    vistos, por = set(), {}
+    for f in glob.glob("/proc/[0-9]*/fdinfo/*"):
+        t = leer(f)
+        if "drm-client-id" not in t:
+            continue
+        c = re.search(r"^drm-client-id:\s+(\d+)", t, re.M)
+        if not c or c.group(1) in vistos:
+            continue
+        vistos.add(c.group(1))
+        pid = f.split("/")[2]
+        orden = leer(f"/proc/{pid}/cmdline").replace("\0", " ").strip()
+        nombre = next((n for pat, n in GRAFICA_NOMBRES if re.search(pat, orden)), None) or (orden.split(" ")[0].rsplit("/", 1)[-1] or "?")
+        b = _bytes(t, "resident")
+        if nombre == "Escritorio (niri)":
+            b = max(0, b - _bytes(t, "shared"))
+        por[nombre] = por.get(nombre, 0) + b
+    return sum(por.values()), sorted(por.items(), key=lambda x: -x[1])
+
+
+def grafica():
+    return grafica_quien()[0]
+
+
+NOMBRES = [
+    (r"npu-llm\.service", "NPU (Copilot)", "npu"),
+    (r"brave|chromium|firefox", "Navegador", "brave"),   # 09/11: Firefox es el navegador; la clave «brave» la usa el panel
+    (r"niri\.service", "Escritorio (niri)", "niri"),
+    (r"dms\.service", "Barra (DMS)", "dms"),
+    (r"discord", "Discord", "otro"),
+    (r"kitty", "Terminales", "otro"),
+    (r"llm-yoga\.service", "LLM local", "otro"),
+    (r"yoga-panel|quickshell", "Panel Super+K", "otro"),
+    (r"niri-sh|niri-spawn", "Lanzado con atajos", "otro"),
+]
+
+
+def grupos():
+    acc = {}
+    for d in glob.glob(CG + "/*.slice/*"):
+        if not os.path.isdir(d):
+            continue
+        b = os.path.basename(d)
+        cur, swp = num(d + "/memory.current"), num(d + "/memory.swap.current")
+        if cur + swp < 64 * 1024 ** 2:
+            continue
+        nombre, clase = None, "otro"
+        for pat, n, c in NOMBRES:
+            if re.search(pat, b, re.I):
+                nombre, clase = n, c
+                break
+        if not nombre:
+            nombre = re.sub(r"^app-|\.scope$|\.service$|@.*$", "", b).replace("\\x2d", "-")
+            nombre = re.sub(r"-[0-9a-z]{6,}$", "", nombre)[:22]
+        g = acc.setdefault(nombre, {"n": nombre, "c": clase, "gb": 0, "swap": 0})
+        g["gb"] += cur / GB
+        g["swap"] += swp / GB
+    return sorted(acc.values(), key=lambda g: -(g["gb"] + g["swap"]))[:7]
+
+
+def swaps():
+    zram, fich = [0, 0], [0, 0]
+    for l in leer("/proc/swaps").splitlines()[1:]:
+        p = l.split()
+        if len(p) < 4:
+            continue
+        tam, uso = int(p[2]) * 1024 / GB, int(p[3]) * 1024 / GB
+        if "zram" in p[0]:
+            zram = [zram[0] + uso, zram[1] + tam]
+        else:
+            fich = [fich[0] + uso, fich[1] + tam]
+    mm = leer("/sys/block/zram0/mm_stat").split()
+    compr = int(mm[1]) / GB if len(mm) > 1 else 0
+    return zram, fich, compr
+
+
+def kswapd_ticks():
+    for p in glob.glob("/proc/[0-9]*/comm"):
+        if leer(p).strip() == "kswapd0":
+            s = leer(p.replace("comm", "stat")).rsplit(")", 1)[-1].split()
+            return int(s[11]) + int(s[12])
+    return 0
+
+
+def psi():
+    o = {}
+    for l in leer("/proc/pressure/memory").splitlines():
+        p = l.split()
+        o[p[0]] = float(p[1].split("=")[1])
+    return o.get("some", 0.0), o.get("full", 0.0)
+
+
+def bloques():
+    for l in leer("/proc/buddyinfo").splitlines():
+        if " Normal " in l:
+            c = [int(x) for x in l.split()[4:]]
+            # orden 9 = 2 MB, orden 10 = 4 MB
+            return (c[9] * 2 + c[10] * 4) if len(c) > 10 else 0
+    return 0
+
+
+def cache_grupos():
+    """Caché de ficheros por grupo (app/background/session.slice, system.slice)."""
+    acc = {}
+    for sl in ("app.slice", "background.slice", "session.slice", "system.slice"):
+        p = CG + "/" + sl if not sl.startswith("system") else "/sys/fs/cgroup/" + sl
+        if not os.path.isdir(p):
+            continue
+        ms = leer(p + "/memory.stat")
+        for linea in ms.splitlines():
+            if linea.startswith("file "):
+                acc[sl.replace(".slice", "")] = int(linea.split()[1]) / GB
+                break
+    return acc
+
+
+def programas():
+    """Caché y swap por programa (cgroups hijos de app/background/session.slice)."""
+    # Permitir override con CBASE solo si no es root (para pruebas)
+    cg_base = os.environ.get("CBASE", CG) if os.getuid() != 0 else CG
+    acc = {}
+    for sl in ("app.slice", "background.slice", "session.slice"):
+        p = cg_base + "/" + sl
+        if not os.path.isdir(p):
+            continue
+        grupo_legible = {"app.slice": "apps", "background.slice": "fondo", "session.slice": "sesión"}[sl]
+        for entry in glob.glob(p + "/*"):
+            if not os.path.isdir(entry):
+                continue
+            b = os.path.basename(entry)
+            ms = leer(entry + "/memory.stat")
+            cache_bytes = 0
+            for linea in ms.splitlines():
+                if linea.startswith("file "):
+                    cache_bytes = int(linea.split()[1])
+                    break
+            swap = num(entry + "/memory.swap.current")
+            if cache_bytes < 50 * 1024 ** 2 and swap == 0:
+                continue
+            # Nombre legible
+            nombre, clase = None, "otro"
+            for pat, n, c in NOMBRES:
+                if re.search(pat, b, re.I):
+                    nombre, clase = n, c
+                    break
+            if not nombre:
+                # Quitar prefijos y sufijos
+                nombre = re.sub(r"^app-|^dms-|^niri-", "", b)
+                nombre = re.sub(r"\.scope$|\.service$|@.*$", "", nombre)
+                nombre = nombre.replace("\\x2d", "-")
+                # Quitar ID tipo -mw6o2nsymc42
+                nombre = re.sub(r"-[a-z0-9]{12,}$", "", nombre)
+                nombre = nombre[:30]
+            # Agrupar por nombre
+            k = nombre
+            if k not in acc:
+                acc[k] = {"n": nombre, "g": grupo_legible, "c": clase, "cache_gb": 0, "swap_mb": 0}
+            acc[k]["cache_gb"] += cache_bytes / GB
+            acc[k]["swap_mb"] += swap / 1024 ** 2
+    # Filtrar y ordenar: swap primero, luego caché
+    res = [p for p in acc.values() if p["cache_gb"] >= 0.05 or p["swap_mb"] > 0]
+    res.sort(key=lambda x: (-x["swap_mb"], -x["cache_gb"]))
+    return res
+
+
+def npu_activo():
+    """True si npu-llm.service está activo."""
+    try:
+        r = os.system("systemctl --user is-active --quiet npu-llm.service 2>/dev/null")
+        return r == 0
+    except OSError:
+        return False
+
+
+def kswapd_rendido():
+    """True si node_unreclaimable: 1 en /proc/zoneinfo (Node 0)."""
+    for l in leer("/proc/zoneinfo").splitlines():
+        if "node_unreclaimable:" in l:
+            return l.split()[-1] == "1"
+    return False
+
+
+def colchon():
+    """watermark_scale_factor configurado en /etc/sysctl.d/90-yoga-memoria.conf."""
+    for l in leer("/etc/sysctl.d/90-yoga-memoria.conf").splitlines():
+        if l.startswith("vm.watermark_scale_factor"):
+            try:
+                return int(l.split("=")[1].strip())
+            except (IndexError, ValueError):
+                pass
+    return 200
+
+
+def zoneinfo_marcas():
+    """(low_gb, high_gb) de la zona Normal en /proc/zoneinfo (Node 0)."""
+    low, high = 0, 0
+    en_normal = False
+    for l in leer(os.getenv("YM_ZONEINFO", "/proc/zoneinfo")).splitlines():   # pruebas: otro fichero
+        if "zone   Normal" in l:
+            en_normal = True
+        elif en_normal:
+            c = l.split()
+            # exactamente «low N» / «high N»: las reservas por CPU («high:  N» de pagesets) no son la marca
+            if len(c) == 2 and c[0] == "low" and not low:
+                low = int(c[1]) * 4096 / GB
+            elif len(c) == 2 and c[0] == "high" and not high:
+                high = int(c[1]) * 4096 / GB
+            elif l.startswith("Node"):
+                break
+    return low, high
+
+
+def detector_estado():
+    """14/11 (PLAN-FABLE-YOGA A1): el vigilante va a demanda. «activo» solo si el servicio corre (no basta con que
+    exista el fichero) y, si lo encendió `yoga-memoria-root parones on`, la hora a la que se apaga solo."""
+    est = os.getenv("YM_DETECTOR")                      # pruebas: «activo» o «apagado» sin systemd
+    if est is None:
+        try:
+            r = subprocess.run(["systemctl", "is-active", "--quiet", "yoga-parones.service"], timeout=2)
+            est = "activo" if r.returncode == 0 else "apagado"
+        except (OSError, subprocess.TimeoutExpired):
+            est = "error"
+    hasta = None
+    if est == "activo":
+        try:
+            hasta = int(open(os.getenv("YM_PARONES_HASTA", "/run/yoga-parones.hasta")).read().strip())
+        except (OSError, ValueError):
+            hasta = None                                # encendido a mano (systemctl start): sin cuenta atrás
+    return est, hasta
+
+
+def parones_recientes():
+    """Cuántos parones en los últimos 10 min, el último y el último «sin responder» leyendo parones.jsonl."""
+    ruta = os.getenv("YM_PARONES", "/var/lib/yoga-parones/parones.jsonl")   # pruebas: otro fichero
+    est, hasta = detector_estado()
+    if not os.path.exists(ruta):
+        return {"detector": est, "hasta": hasta}
+    try:
+        # Leer solo las últimas ~200 líneas (barato)
+        with open(ruta, "rb") as f:
+            f.seek(0, 2)
+            tam = f.tell()
+            f.seek(max(0, tam - 100000), 0)
+            lineas = f.read().decode(errors="replace").splitlines()
+    except OSError:
+        return {"detector": "error"}
+
+    ahora = time.time()
+    hace_10_min = ahora - 600
+    parones = []
+    sin_responder = []
+    for l in lineas:
+        if not l.strip():
+            continue
+        try:
+            e = json.loads(l)
+            if e.get("tipo") == "pausa":                   # 08/11: dormido o sin pantalla; anula el aviso que hubiera abierto
+                if e.get("anula"):
+                    sin_responder = [x for x in sin_responder if x.get("desde") != e["anula"]]
+                continue
+            if e.get("tipo") in ("sin_responder", "congelado"):   # «congelado» = el final, con la duración total
+                sin_responder.append(e)
+            elif e.get("hora"):
+                parones.append(e)
+        except json.JSONDecodeError:
+            continue
+
+    # Parones en los últimos 10 min
+    def segundos(h):          # «2026-11-07 22:59:17.847» (hora local del detector) → segundos
+        try:
+            return time.mktime(time.strptime(str(h)[:19], "%Y-%m-%d %H:%M:%S"))
+        except (ValueError, OverflowError):
+            return 0.0
+    recientes = [p for p in parones if segundos(p.get("hora")) >= hace_10_min]
+    ultimo = parones[-1] if parones else None
+    ultimo_sr = sin_responder[-1] if sin_responder else None
+
+    return {
+        "detector": est,
+        "hasta": hasta,
+        "parones_10min": len(recientes),
+        "ultimo": {"quien": ultimo.get("quien"), "ms": ultimo.get("ms"), "causa": ultimo.get("causa")} if ultimo else None,
+        "ultimo_sin_responder": {"desde": ultimo_sr.get("desde"), "s": ultimo_sr.get("s")} if ultimo_sr else None,
+    }
+
+
+def main():
+    t = time.time()
+    m, v = meminfo(), vmstat()
+    ks = kswapd_ticks()
+    ahora = {"t": t, "ks": ks, **{k: v.get(k, 0) for k in
+             ("pgscan_kswapd", "pgsteal_kswapd", "compact_stall", "pswpout", "pswpin", "allocstall_normal",
+              "allocstall_movable", "workingset_refault_anon")}}
+    try:
+        prev = json.loads(leer(PREV, "{}"))
+    except ValueError:
+        prev = {}
+    try:
+        with open(PREV, "w") as f:
+            json.dump(ahora, f)
+    except OSError:
+        pass
+    dt = t - prev.get("t", t)
+    tasa = (lambda k: max(0, ahora[k] - prev.get(k, ahora[k])) / dt) if dt > 0.5 else (lambda k: 0.0)
+    hz = os.sysconf("SC_CLK_TCK")
+
+    total, libre = m["MemTotal"], m["MemFree"]
+    cache = max(0, m.get("Cached", 0) - m.get("Shmem", 0)) + m.get("Buffers", 0) + m.get("SReclaimable", 0)
+    fija = m.get("Unevictable", 0)
+    gpu, quien_gpu = grafica_quien()
+    progs = m.get("AnonPages", 0)
+    usado = total - libre - cache
+    gpu = min(gpu, max(0, usado - fija - progs))
+    sistema = max(0, usado - fija - progs - gpu)
+    some, full = psi()
+    zram, fich, compr = swaps()
+    low, high = zoneinfo_marcas()
+
+    print(json.dumps({
+        "total": total / GB, "disponible": m.get("MemAvailable", 0) / GB, "libre": libre / GB,
+        "tramos": {"npu": fija / GB, "gpu": gpu / GB, "programas": progs / GB, "sistema": sistema / GB,
+                   "cache": cache / GB, "libre": libre / GB},
+        "grupos": grupos(),
+        "grafica": [{"n": n, "gb": round(b / GB, 2)} for n, b in quien_gpu if b >= 50 * 2 ** 20][:7],
+        "cache_grupos": cache_grupos(),
+        "programas": programas(),
+        "npu_activo": npu_activo(),
+        "zram": zram, "zram_compr": compr, "swapfile": fich,
+        "bloques_mb": bloques(),
+        "liberador_pct": round(100 * tasa("ks") / hz, 1),
+        "liberador_mb_s": round(tasa("pgscan_kswapd") * 4096 / 1024 ** 2, 1),
+        "liberado_fuerza_min": round(60 * (tasa("allocstall_normal") + tasa("allocstall_movable")), 1),
+        "pgsteal_kswapd_mb_s": round(tasa("pgsteal_kswapd") * 4096 / 1024 ** 2, 1),
+        "compactacion_s": round(tasa("compact_stall"), 2),
+        "swap_sale_mb_s": round(tasa("pswpout") * 4096 / 1024 ** 2, 2),
+        "swap_entra_mb_s": round(tasa("pswpin") * 4096 / 1024 ** 2, 2),
+        "psi": some, "psi_full": full,
+        "umbral": num("/proc/sys/vm/extfrag_threshold"), "swappiness": num("/proc/sys/vm/swappiness"),
+        "swap_total_mb": round((zram[0] + fich[0]) * 1024, 1),
+        "kswapd_rendido": kswapd_rendido(),
+        "colchon": colchon(),
+        "marcas": {"low_gb": round(low, 2), "high_gb": round(high, 2)},
+        "parones": parones_recientes(),
+    }, separators=(",", ":")))
+
+
+def horas(ahora=None):
+    """`yoga-memoria horas` (08/11): las últimas 24 h del detector, una entrada por hora (la más vieja primero), para la
+    barrita de Tirones. n = parones, n200/n500 = de 200 y 500 ms o más, congelado_s = el «sin responder» más largo que
+    empezó en esa hora. Lee el fichero entero: la pestaña lo pide una vez por minuto, no cada 2 s."""
+    ruta = os.getenv("YM_PARONES", "/var/lib/yoga-parones/parones.jsonl")
+    ahora = ahora or float(os.getenv("YM_AHORA") or time.time())   # YM_AHORA: solo pruebas
+    base = int(ahora // 3600 * 3600) - 23 * 3600          # inicio de la hora más vieja (hora local entera)
+    filas = [{"t": base + i * 3600, "h": time.strftime("%H", time.localtime(base + i * 3600)),
+              "n": 0, "n200": 0, "n500": 0, "congelado_s": 0} for i in range(24)]
+
+    def poner(seg):
+        i = int((seg - base) // 3600)
+        return filas[i] if 0 <= i < 24 else None
+
+    if not os.path.exists(ruta):
+        return {"detector": "apagado", "horas": filas}
+    fecha, ref = "", 0.0                                   # los «congelado» solo traen HH:MM:SS: la fecha de la línea anterior
+    try:
+        f = open(ruta, encoding="utf-8", errors="replace")
+    except OSError:
+        return {"detector": "error", "horas": filas}
+    with f:
+        for l in f:
+            try:
+                e = json.loads(l)
+            except json.JSONDecodeError:
+                continue
+            h = str(e.get("hora") or "")
+            if len(h) >= 19:
+                fecha = h[:10]
+                try:
+                    ref = time.mktime(time.strptime(h[:19], "%Y-%m-%d %H:%M:%S"))
+                except (ValueError, OverflowError):
+                    pass
+            if e.get("tipo") == "congelado":
+                if not fecha or not e.get("desde"):
+                    continue
+                try:
+                    seg = time.mktime(time.strptime(fecha + " " + str(e["desde"])[:8], "%Y-%m-%d %H:%M:%S"))
+                except (ValueError, OverflowError):
+                    continue
+                if ref and seg > ref + 3600:              # empezó antes de medianoche y el aviso ya era del día siguiente
+                    seg -= 86400
+                fila = poner(seg)
+                if fila:
+                    fila["congelado_s"] = max(fila["congelado_s"], int(e.get("s") or 0))
+                continue
+            if e.get("tipo") or len(h) < 19:              # «sin_responder» es el aviso en curso: cuenta el «congelado» final
+                continue
+            try:
+                seg = time.mktime(time.strptime(h[:19], "%Y-%m-%d %H:%M:%S"))
+            except (ValueError, OverflowError):
+                continue
+            fila = poner(seg)
+            if fila:
+                ms = e.get("ms") or 0
+                fila["n"] += 1
+                fila["n200"] += ms >= 200
+                fila["n500"] += ms >= 500
+    return {"detector": "activo", "horas": filas}
+
+
+if __name__ == "__main__":
+    import sys
+    if sys.argv[1:2] == ["horas"]:
+        print(json.dumps(horas(), separators=(",", ":")))
+    else:
+        main()

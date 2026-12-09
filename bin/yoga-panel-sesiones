@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# yoga-panel-sesiones — las sesiones de tmux of this machine and of the SSH hosts you list para la pestaña «Sesiones» del panel (Super+K),
+# entrar en una, verla y cerrarla. Crear y renombrar, en `yoga sesiones`. 2026-11-01
+#
+#   yoga-panel-sesiones listar                    una línea por sesión, separado por tabuladores:
+#                                                   S  máquina  nombre  actividad(epoch)  adjunta(0|1)  programa
+#                                                 y una «X  máquina» por cada máquina que no responde
+#   yoga-panel-sesiones previa <máquina> <nombre>  lo último de la sesión (200 líneas), sin colores (vista previa)
+#   yoga-panel-sesiones entrar <máquina> <nombre>  abre kitty y entra (tmux attach; por ssh si es remota)
+#   yoga-panel-sesiones cerrar <máquina> <nombre>  cierra la sesión (tmux kill-session)
+#
+# Las remotas van con una conexión fija por máquina (ControlMaster, como `yoga sesiones`): un ssh por refresco y por
+# clic llegaba al límite de conexiones a medio abrir del servidor (MaxStartups) y cortaba con «Connection reset».
+set -u
+# This machine is always "local"; add SSH hosts with COCKPIT_SESSION_HOSTS="host1 host2" (ssh aliases, key auth).
+MAQUINAS=(local ${COCKPIT_SESSION_HOSTS:-})
+FMT=$'#{session_name}\t#{session_activity}\t#{session_attached}\t#{pane_current_command}'
+SSH=(ssh -o ConnectTimeout=3 -o BatchMode=yes -o ControlMaster=auto
+     -o "ControlPath=$HOME/.ssh/cm-sesiones-%h" -o ControlPersist=10m)
+
+listar_una() {
+  local m=$1 salida rc
+  if [ "$m" = local ]; then
+    salida=$(tmux -u ls -F "$FMT" 2>/dev/null); rc=0   # local: sin servidor = sin sesiones, nunca «caída»
+  else
+    salida=$("${SSH[@]}" "$m" "tmux -u ls -F '$FMT'" 2>&1); rc=$?
+    # «no server running» = la máquina responde pero no tiene sesiones (no es que esté caída)
+    if [ $rc -ne 0 ] && printf '%s' "$salida" | grep -q "no server running\|No such file\|error connecting"; then
+      rc=0; salida=""
+    fi
+  fi
+  if [ $rc -ne 0 ]; then printf 'X\t%s\n' "$m"; return; fi
+  [ -n "$salida" ] && printf '%s\n' "$salida" | awk -v m="$m" 'BEGIN{FS=OFS="\t"} {print "S", m, $1, $2, $3, $4}'
+}
+
+# El nombre va dentro de comillas dobles en la orden remota: escapar lo que sh interpretaría
+escapar() { printf '%s' "=$1" | sed 's/[\\"$`]/\\&/g'; }
+
+previa() {
+  local m=$1 n=$2 salida
+  if [ "$m" = local ]; then
+    salida=$(tmux -u capture-pane -p -J -S -200 -t "=$n:" 2>/dev/null)
+  else
+    salida=$("${SSH[@]}" "$m" "tmux -u capture-pane -p -J -S -200 -t \"$(escapar "$n"):\"" 2>/dev/null)
+  fi
+  printf '%s\n' "$salida" | sed -e 's/\x1b\[[0-9;?]*[A-Za-z]//g' -e 's/\x1b[()][A-Za-z0-9]//g' \
+    -e 's/\x1b[=>]//g' -e 's/.*\r//'
+}
+
+cerrar() {
+  local m=$1 n=$2
+  if [ "$m" = local ]; then
+    tmux -u kill-session -t "=$n" 2>/dev/null
+  else
+    "${SSH[@]}" "$m" "tmux -u kill-session -t \"$(escapar "$n")\"" 2>/dev/null
+  fi
+}
+
+entrar() {
+  local m=$1 n=$2
+  if [ "$m" = local ]; then
+    exec kitty --class cockpit-session tmux -u attach -t "=$n"
+  fi
+  exec kitty --class cockpit-session "${SSH[@]}" -t "$m" "tmux -u attach -t \"$(escapar "$n")\""
+}
+
+case ${1:-listar} in
+  listar)
+    for m in "${MAQUINAS[@]}"; do listar_una "$m" & done
+    wait ;;
+  previa|entrar|cerrar)
+    [ $# -eq 3 ] || { echo "uso: yoga-panel-sesiones $1 <máquina> <nombre>" >&2; exit 2; }
+    "$1" "$2" "$3" ;;
+  *) echo "uso: yoga-panel-sesiones [listar|previa|entrar|cerrar <máquina> <nombre>]" >&2; exit 2 ;;
+esac

@@ -1,0 +1,4 @@
+#!/bin/sh
+# moving watts so the sparkline has a shape
+awk -v t="$(date +%s.%N)" 'BEGIN{c=4.6+1.4*sin(t/2.3)+0.5*sin(t/0.9); n=c*0.64; g=0.5+0.2*sin(t/3.1); m=0.35; r=c-n-g-m; if(r<0)r=0.1;
+printf "equipo %.1f\ncarga -\nchip %.1f\nnucleos %.1f\ngrafica %.1f\nmemoria %.1f\nresto %.1f\nportatil %.1f\nnpu %.1f\nnpu_mhz 0\n", c+4.4, c, n, g, m, r, 4.4, 0}'

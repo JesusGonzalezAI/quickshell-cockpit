@@ -1,0 +1,13 @@
+   Compiling cockpit-core v0.4.2
+   Compiling quickshell-bridge v0.1.9
+warning: unused variable `ticks` in render.rs:88
+    Finished `release` profile [optimized] target(s) in 41.3s
+     Running tests/layout.rs
+running 12 tests
+test card_grid_keeps_row_height ... ok
+test rail_tabs_follow_order ... ok
+test spark_scales_to_max ... ok
+test help_bar_shows_hover_text ... ok
+test result: ok. 12 passed; 0 failed
+
+$ cargo run --release -- --demo

@@ -1,0 +1,8 @@
+#!/bin/sh
+n=$(date +%s)
+printf 'S\tlocal\tbuild\t%d\t1\tcargo\n' $((n-40))
+printf 'S\tlocal\tnotes\t%d\t0\tnvim\n' $((n-1500))
+printf 'S\tbuilder\ttrain-run\t%d\t0\tpython3\n' $((n-300))
+printf 'S\tbuilder\tlogs\t%d\t0\ttail\n' $((n-9000))
+printf 'S\tstorage\tbackup\t%d\t0\trsync\n' $((n-20000))
+printf 'X\tedge\n'

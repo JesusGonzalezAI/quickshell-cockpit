@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""yoga-grafica (2026-11-11): una línea JSON con el estado de la gráfica Arc 140V (driver xe) para la pestaña Gráfica de
+Super+K. the owner: «¿hay algo como el Intel Graphics Command Center en Linux?»; esto es su panel propio.
+
+Solo lee; no necesita root ni cambia nada. Fuentes:
+- Frecuencias y motivo de recorte: /sys/class/drm/card0/device/tile0/gt{0,1}/freq0 (gt0 = 3D y cómputo, gt1 = vídeo).
+- Uso por motor y por programa: drm-cycles-* de /proc/*/fdinfo (como nvtop; gtidle se congela si no duerme, CLAUDE.md).
+  El % sale de la diferencia con la lectura anterior, guardada en $XDG_RUNTIME_DIR/yoga-grafica.prev.
+- Vatios de la gráfica: /run/cpustat/desglose (lo escribe cpustat-daemon como root con RAPL «uncore»).
+- Enchufado: /sys/class/power_supply (el mínimo de 1000 MHz enchufado lo pone yoga-arc-enchufado).
+Rutas de prueba (solo sin root): YG_TILE, YG_PROC, YG_DESGLOSE, YG_PS, YG_PREV.
+"""
+import json
+import os
+import re
+import time
+
+ROOT = os.geteuid() == 0
+
+
+def ruta(var, defecto):
+    return defecto if ROOT else os.environ.get(var, defecto)
+
+
+TILE = ruta("YG_TILE", "/sys/class/drm/card0/device/tile0")
+PROC = ruta("YG_PROC", "/proc")
+DESGLOSE = ruta("YG_DESGLOSE", "/run/cpustat/desglose")
+PS = ruta("YG_PS", "/sys/class/power_supply")
+PREV = ruta("YG_PREV", os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "yoga-grafica.prev"))
+
+# Clase de motor del driver → nombre en la pestaña
+MOTORES = {"rcs": "3d", "ccs": "computo", "vcs": "video", "vecs": "mejora", "bcs": "copia"}
+UNIDAD = {"": 1, "B": 1, "KiB": 1024, "MiB": 1024 ** 2, "GiB": 1024 ** 3}
+
+
+def leer(p, d=""):
+    try:
+        with open(p) as f:
+            return f.read().strip()
+    except OSError:
+        return d
+
+
+def entero(p):
+    try:
+        return int(leer(p, "0").split()[0])
+    except (ValueError, IndexError):
+        return 0
+
+
+def gt(n):
+    """Frecuencias de un GT, en MHz, y los motivos de recorte activos."""
+    f = os.path.join(TILE, f"gt{n}", "freq0")
+    if not os.path.isdir(f):
+        return None
+    th = os.path.join(f, "throttle")
+    limita = []
+    if os.path.isdir(th):
+        for nombre in sorted(os.listdir(th)):
+            if nombre.startswith("reason_") and leer(os.path.join(th, nombre)) == "1":
+                limita.append(nombre[len("reason_"):])
+    perfil = re.search(r"\[(\w+)\]", leer(os.path.join(f, "power_profile")))
+    return {"mhz": entero(os.path.join(f, "act_freq")), "pedida": entero(os.path.join(f, "cur_freq")),
+            "min": entero(os.path.join(f, "min_freq")), "max": entero(os.path.join(f, "max_freq")),
+            "tope": entero(os.path.join(f, "rp0_freq")), "suelo": entero(os.path.join(f, "rpn_freq")),
+            "limita": limita, "perfil": perfil.group(1) if perfil else ""}
+
+
+def bytes_de(v):
+    m = re.match(r"(\d+)\s*(\w*)", v)
+    return int(m.group(1)) * UNIDAD.get(m.group(2), 1) if m else 0
+
+
+def clientes():
+    """{client_id: {"n": programa, "c": {clase: ciclos}, "t": {clase: total}, "mem": bytes}} de los fds de la gráfica."""
+    out = {}
+    for pid in os.listdir(PROC):
+        if not pid.isdigit():
+            continue
+        fd_dir = os.path.join(PROC, pid, "fd")
+        try:
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue
+        nombre = None
+        for fd in fds:
+            try:
+                if not os.readlink(os.path.join(fd_dir, fd)).startswith("/dev/dri/"):
+                    continue
+            except OSError:
+                continue
+            info = leer(os.path.join(PROC, pid, "fdinfo", fd))
+            if "drm-driver:\txe" not in info and "drm-driver: xe" not in info:
+                continue
+            cid = re.search(r"^drm-client-id:\s*(\d+)", info, re.M)
+            if not cid or cid.group(1) in out:
+                continue
+            if nombre is None:
+                nombre = leer(os.path.join(PROC, pid, "comm"), "?")
+            c, t = {}, {}
+            for k, v in re.findall(r"^drm-cycles-(\w+):\s*(\d+)", info, re.M):
+                c[k] = int(v)
+            for k, v in re.findall(r"^drm-total-cycles-(\w+):\s*(\d+)", info, re.M):
+                t[k] = int(v)
+            mem = sum(bytes_de(v) for v in re.findall(r"^drm-resident-(?:system|gtt):\s*(.+)$", info, re.M))
+            out[cid.group(1)] = {"n": nombre, "c": c, "t": t, "mem": mem}
+    return out
+
+
+def vatios():
+    d = {}
+    for linea in leer(DESGLOSE).splitlines():
+        p = linea.split()
+        if len(p) == 2:
+            try:
+                d[p[0]] = float(p[1])
+            except ValueError:
+                pass  # «-» = no se puede medir ahora
+    return d.get("grafica"), d.get("chip")
+
+
+def enchufado():
+    try:
+        for s in os.listdir(PS):
+            b = os.path.join(PS, s)
+            if leer(os.path.join(b, "type")) == "Mains" and leer(os.path.join(b, "online")) == "1":
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def main():
+    ahora = clientes()
+    try:
+        with open(PREV) as f:
+            antes = json.load(f)
+    except (OSError, ValueError):
+        antes = {}
+    try:
+        tmp = PREV + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(ahora, f)
+        os.replace(tmp, PREV)
+    except OSError:
+        pass
+
+    # % por motor = ciclos ocupados de todos los programas / ciclos del reloj de la gráfica, entre dos lecturas.
+    # Un programa nuevo no cuenta hasta su segunda lectura; uno que cierra no resta (solo los que siguen).
+    motores = {v: None for v in MOTORES.values()}
+    apps = {}
+    if antes:
+        dt = {}
+        ocup = {k: 0 for k in MOTORES}
+        for cid, cl in ahora.items():
+            pr = antes.get(cid)
+            if not pr:
+                continue
+            app = apps.setdefault(cl["n"], {"n": cl["n"], "ciclos": {}, "mb": 0})
+            for k in MOTORES:
+                d = cl["c"].get(k, 0) - pr["c"].get(k, 0)
+                tt = cl["t"].get(k, 0) - pr["t"].get(k, 0)
+                if tt > 0:
+                    dt[k] = max(dt.get(k, 0), tt)
+                if d > 0:
+                    ocup[k] += d
+                    app["ciclos"][k] = app["ciclos"].get(k, 0) + d
+        for k, nombre in MOTORES.items():
+            if dt.get(k):
+                motores[nombre] = round(min(100.0, 100.0 * ocup[k] / dt[k]), 1)
+        for a in apps.values():
+            a["pct"] = round(min(100.0, max([100.0 * v / dt[k] for k, v in a["ciclos"].items() if dt.get(k)] or [0])), 1)
+            del a["ciclos"]
+    for cl in ahora.values():
+        apps.setdefault(cl["n"], {"n": cl["n"], "pct": None, "mb": 0})["mb"] += cl["mem"] / 1048576
+    lista = sorted(apps.values(), key=lambda a: (-(a["pct"] or 0), -a["mb"]))
+    for a in lista:
+        a["mb"] = round(a["mb"])
+
+    w, w_chip = vatios()
+    usos = [v for v in motores.values() if v is not None]
+    print(json.dumps({
+        "ts": int(time.time()),
+        "render": gt(0), "media": gt(1),
+        "uso": max(usos) if usos else None,
+        "motores": motores,
+        "apps": lista[:6], "n_apps": len(lista),
+        "mem_mb": round(sum(c["mem"] for c in ahora.values()) / 1048576),
+        "w": w, "w_chip": w_chip,
+        "enchufado": enchufado(),
+    }, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
